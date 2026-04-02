@@ -22,13 +22,12 @@ async def main() -> None:
     toolkit.register_tool_function(execute_shell_command)
     toolkit.register_tool_function(execute_python_code)
     toolkit.register_tool_function(view_text_file)
-
     agent = ReActAgent(
         name="Friday",
         sys_prompt="You are a helpful assistant named Friday.",
         model=DashScopeChatModel(
             api_key=os.environ.get("DASHSCOPE_API_KEY"),
-            model_name="qwen-max",
+            model_name="qwen3.6-plus",
             enable_thinking=False,
             stream=True,
         ),

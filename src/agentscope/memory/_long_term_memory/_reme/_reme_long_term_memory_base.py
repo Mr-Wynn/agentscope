@@ -1,6 +1,49 @@
 # -*- coding: utf-8 -*-
 """Base long-term memory implementation using ReMe library.
 
+文件概述
+========
+ReMeLongTermMemoryBase 是所有 ReMe 系长期记忆实现的基类，负责：
+1. 与 reme-ai 库建立连接（初始化 ReMeApp）；
+2. 从 AgentScope 模型中提取 API 凭据并转换为 ReMe 格式；
+3. 通过 async with 管理 ReMeApp 的生命周期（上下文管理器）。
+
+ReMeApp 是什么
+==============
+ReMe（Retrieval-enhanced Memory）是 ModelScope 开源的智能体记忆框架，
+提供结构化的记忆管理能力。ReMeApp 是其核心应用对象，封装了以下功能：
+- 个人记忆（Personal Memory）：存储用户偏好/个人信息
+- 工具记忆（Tool Memory）：存储工具使用经验/最佳实践
+- 任务记忆（Task Memory）：存储任务执行轨迹/经验教训
+- 语义向量检索（Embedding-based Retrieval）
+
+支持的模型提供商
+================
+- DashScope（阿里云）：通过 DashScopeChatModel / DashScopeTextEmbedding
+- OpenAI：通过 OpenAIChatModel / OpenAITextEmbedding
+
+模型凭据提取逻辑
+================
+DashScope：使用固定 endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+OpenAI：从 model.client.base_url 和 model.client.api_key 动态提取
+
+ReMeApp 的 config_args 参数
+============================
+通过 config_args（list of "key=value" 字符串）覆盖 ReMe 配置：
+    - "llm.default.model_name=qwen-max"
+    - "embedding_model.default.model_name=text-embedding-v3"
+    - "embedding_model.default.params={\"dimensions\": 1024}"
+
+生命周期管理
+============
+ReMe 的底层依赖异步资源（连接池/数据库连接等），必须通过 async with 管理：
+    async with memory:        # __aenter__: 启动 ReMeApp 上下文
+        await memory.record(...)
+        await memory.retrieve(...)
+    # __aexit__: 自动清理 ReMeApp 资源
+
+_app_started 标志用于防止未进入 async with 时调用操作方法。
+
 This module provides a base class for long-term memory implementations
 that integrate with the ReMe library. ReMe enables agents to maintain
 persistent, searchable memories across sessions and contexts.
@@ -184,18 +227,17 @@ class ReMeLongTermMemoryBase(LongTermMemoryBase, metaclass=ABCMeta):
         """
         super().__init__()
 
-        # Store agent and workspace identifiers
+        # 存储 agent 和工作区标识符，用于记忆组织和隔离
         self.agent_name = agent_name
-        # Maps to ReMe's workspace_id concept
+        # user_name 映射为 ReMe 的 workspace_id，实现多用户记忆隔离
         self.workspace_id = user_name
         self.run_name = run_name
 
-        # Build configuration arguments for ReMeApp
-        # These will be passed as command-line style config overrides
+        # 构建 ReMeApp 的 config_args 列表（"key=value" 格式的配置覆盖）
         config_args = []
 
-        # Extract LLM API credentials based on model type
-        # DashScope uses a fixed endpoint, OpenAI can have custom base_url
+        # 根据 LLM 模型类型提取 API 凭据
+        # DashScope 使用固定 endpoint，OpenAI 可以自定义 base_url
         if isinstance(model, DashScopeChatModel):
             llm_api_base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
             llm_api_key = model.api_key
@@ -211,15 +253,13 @@ class ReMeLongTermMemoryBase(LongTermMemoryBase, metaclass=ABCMeta):
                 f"Got {type(model).__name__} instead.",
             )
 
-        # Extract model name and add to config if provided
+        # 提取模型名称并添加到 config_args
         llm_model_name = model.model_name
 
         if llm_model_name:
             config_args.append(f"llm.default.model_name={llm_model_name}")
 
-        # Extract embedding model API credentials based on type
-        # Similar to LLM, DashScope uses fixed endpoint,
-        # OpenAI can be customized
+        # 根据 Embedding 模型类型提取 API 凭据
         if isinstance(embedding_model, DashScopeTextEmbedding):
             embedding_api_base = (
                 "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -241,7 +281,7 @@ class ReMeLongTermMemoryBase(LongTermMemoryBase, metaclass=ABCMeta):
                 f"Got {type(embedding_model).__name__} instead.",
             )
 
-        # Extract embedding model name and add to config if provided
+        # 提取 Embedding 模型名和维度参数
         embedding_model_name = embedding_model.model_name
 
         if embedding_model_name:
@@ -254,10 +294,8 @@ class ReMeLongTermMemoryBase(LongTermMemoryBase, metaclass=ABCMeta):
             f'embedding_model.default.params={{"dimensions": {dimensions}}}',
         )
 
-        # Attempt to import and initialize ReMe
-        # If import fails, set app to None and issue a warning
-        # This allows the class to be instantiated even without
-        # reme_ai installed
+        # 尝试导入并初始化 reme_ai
+        # 若未安装，直接抛出 ImportError 并给出安装指引
         try:
             from reme_ai import ReMeApp
         except ImportError as e:
@@ -268,20 +306,19 @@ class ReMeLongTermMemoryBase(LongTermMemoryBase, metaclass=ABCMeta):
                 "information.",
             ) from e
 
-        # Initialize ReMe with extracted configurations
+        # 用提取到的所有配置初始化 ReMeApp
         self.app = ReMeApp(
-            *config_args,  # Config overrides as positional args
+            *config_args,  # 以位置参数形式传入配置覆盖
             llm_api_key=llm_api_key,
             llm_api_base=llm_api_base,
             embedding_api_key=embedding_api_key,
             embedding_api_base=embedding_api_base,
-            # Optional custom config file
-            config_path=reme_config_path,
-            # Additional ReMe-specific configurations
-            **kwargs,
+            config_path=reme_config_path,  # 自定义配置文件路径（可选）
+            **kwargs,  # 其他 ReMe 特定配置
         )
 
-        # Track if the app context is active (started via __aenter__)
+        # 标记 ReMeApp 上下文是否已通过 __aenter__ 启动
+        # 子类的操作方法会检查此标志，防止未初始化时调用
         self._app_started = False
 
     async def __aenter__(self) -> "ReMeLongTermMemoryBase":

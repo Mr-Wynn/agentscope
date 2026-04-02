@@ -1,6 +1,88 @@
 # -*- coding: utf-8 -*-
 """The toolkit class for tool calls in agentscope.
 
+该模块提供了 AgentScope 中工具调用（Tool Call）的核心管理类 Toolkit。
+
+核心能力概览：
+1. **工具函数（Tool Functions）管理**
+   - 支持注册普通函数、异步函数、流式函数（Generator/AsyncGenerator）；
+   - 从函数 docstring 中自动解析 JSON Schema，暴露给 LLM；
+   - 支持分组（Group）管理，组可按需激活/停用，节省 LLM 上下文；
+   - 支持 preset_kwargs（预置参数，不暴露给 LLM）；
+   - 支持 Pydantic BaseModel 动态扩展 JSON Schema；
+   - 支持同名冲突策略：raise / override / skip / rename；
+   - 支持 postprocess_func 对工具结果进行后处理；
+   - 支持 async_execution 模式（实验性，后台异步执行并返回 task_id）。
+
+2. **MCP 客户端（MCP Clients）集成**
+   - 直接从 MCP 客户端注册其提供的工具函数；
+   - 支持按客户端名称批量移除工具函数。
+
+3. **Agent Skill（智能体技能）管理**
+   - 从指定目录加载技能（需含 SKILL.md 与 YAML Front Matter）；
+   - 自动生成技能提示词，可附加到系统 prompt 中。
+
+4. **中间件（Middleware）机制**
+   - 洋葱模型中间件，可在工具执行前后注入自定义逻辑（鉴权、日志、修改结果等）。
+
+5. **状态序列化（State Dict）**
+   - 继承自 StateModule，支持 state_dict() / load_state_dict()，
+     用于保存/恢复各工具组的激活状态。
+
+使用示例（Usage Example）：
+
+    import asyncio
+    from agentscope.tool import Toolkit
+    from agentscope.tool._response import ToolResponse
+    from agentscope.message import TextBlock, ToolUseBlock
+
+    # --- 1. 注册普通工具函数 ---
+    def add(a: int, b: int) -> ToolResponse:
+        \"\"\"Add two numbers.
+
+        Args:
+            a (int): First number.
+            b (int): Second number.
+
+        Returns:
+            ToolResponse: The sum.
+        \"\"\"
+        return ToolResponse(content=[TextBlock(type="text", text=str(a + b))])
+
+    toolkit = Toolkit()
+    toolkit.register_tool_function(add)
+
+    # 获取 JSON Schema（暴露给 LLM）
+    schemas = toolkit.get_json_schemas()
+
+    # --- 2. 工具分组管理 ---
+    toolkit.create_tool_group("search", "Search related tools", active=False)
+    toolkit.register_tool_function(add, group_name="search")
+    toolkit.update_tool_groups(["search"], active=True)
+
+    # --- 3. 执行工具调用 ---
+    async def main():
+        tool_call = ToolUseBlock(
+            type="tool_use", id="1", name="add", input={"a": 1, "b": 2}
+        )
+        async for response in toolkit.call_tool_function(tool_call):
+            print(response)  # ToolResponse with "3"
+
+    asyncio.run(main())
+
+    # --- 4. 中间件注册 ---
+    async def logging_middleware(kwargs, next_handler):
+        print(f"Before: {kwargs['tool_call']['name']}")
+        async for resp in await next_handler(**kwargs):
+            yield resp
+        print(f"After: {kwargs['tool_call']['name']}")
+
+    toolkit.register_middleware(logging_middleware)
+
+    # --- 5. Agent Skill 注册 ---
+    # toolkit.register_agent_skill("/path/to/skill_dir")
+    # prompt = toolkit.get_agent_skill_prompt()
+
 TODO: We should consider to split this `Toolkit` class in the future.
 """
 # pylint: disable=too-many-lines
@@ -60,13 +142,17 @@ def _apply_middlewares(
         Coroutine[Any, Any, AsyncGenerator[ToolResponse, None]],
     ],
 ) -> Callable[..., AsyncGenerator[ToolResponse, None]]:
-    """Decorator that applies registered middlewares at runtime.
+    """在运行时动态应用已注册中间件链的装饰器。
 
-    This decorator reads the middleware list from the instance and constructs
-    the middleware chain dynamically during each invocation.
+    该装饰器作用于 Toolkit.call_tool_function()，实现洋葱模型：
+    - 从 Toolkit._middlewares 列表中读取中间件；
+    - 以逆序将中间件逐层包裹，构建调用链；
+    - 最内层为原始 call_tool_function 逻辑，最外层为最后注册的中间件。
 
-    .. note:: Middlewares must be async generator functions that yield
-     `ToolResponse` objects.
+    执行顺序（以两个中间件 mw1、mw2 为例）：
+        mw1 → mw2 → 原始函数 → mw2 → mw1
+
+    .. note:: 中间件必须是异步生成器函数（async generator），yield `ToolResponse`。
     """
 
     @wraps(func)
@@ -74,40 +160,40 @@ def _apply_middlewares(
         self: "Toolkit",
         tool_call: ToolUseBlock,
     ) -> AsyncGenerator[ToolResponse, None]:
-        """Wrapper that applies middleware chain."""
+        """应用中间件链后执行工具函数的包装器。"""
         middlewares = getattr(self, "_middlewares", [])
 
         if not middlewares:
-            # No middlewares, call the original function directly
+            # 无中间件，直接调用原始函数
             async for chunk in await func(self, tool_call):
                 yield chunk
             return
 
-        # Build the middleware chain from innermost to outermost
+        # 构建中间件链：从最内层（base_handler）开始，逆序包裹每个中间件
         async def base_handler(
             **kwargs: Any,
         ) -> AsyncGenerator[ToolResponse, None]:
-            """Base handler that calls the original function."""
+            """最内层处理器：调用原始 call_tool_function 逻辑。"""
             return await func(self, **kwargs)
 
-        # Wrap with each middleware in reverse order
+        # 逆序遍历，使第一个注册的中间件位于最外层
         current_handler = base_handler
         for middleware in reversed(middlewares):
 
             def make_handler(mw: Callable, handler: Callable) -> Callable:
-                """Create wrapped handler for middleware."""
+                """工厂函数：为每个中间件创建独立的闭包处理器，避免循环引用问题。"""
 
                 async def wrapped(
                     **kwargs: Any,
                 ) -> AsyncGenerator[ToolResponse, None]:
-                    """Handler that applies middleware."""
+                    """将中间件与下一层处理器组合的包装器。"""
                     return mw(kwargs, handler)
 
                 return wrapped
 
             current_handler = make_handler(middleware, current_handler)
 
-        # Execute the middleware chain
+        # 执行最外层中间件（即整条链）
         async for chunk in await current_handler(tool_call=tool_call):
             yield chunk
 
@@ -115,25 +201,33 @@ def _apply_middlewares(
 
 
 class Toolkit(StateModule):  # pylint: disable=too-many-public-methods
-    """Toolkit is the core module to register, manage and delete tool
-    functions, MCP clients, Agent skills in AgentScope.
+    """AgentScope 中工具调用的核心管理类。
 
-    About tool functions:
+    Toolkit 负责注册、管理和执行工具函数（Tool Functions）、MCP 客户端工具、
+    以及 Agent Skill（智能体技能）。它是 AgentScope Agent 与外部工具能力之间的
+    统一接口层。
 
-    - Register and parse JSON schemas from their docstrings automatically.
-    - Group-wise tools management, and agentic tools activation/deactivation.
-    - Extend the tool function JSON schema dynamically with Pydantic BaseModel.
-    - Tool function execution with unified streaming interface.
+    **关于工具函数（Tool Functions）：**
 
-    About MCP clients:
+    - 自动从 docstring 解析 JSON Schema，供 LLM 理解函数用途和参数；
+    - 支持按 Group（工具组）管理，可按需激活/停用，节省 LLM 上下文窗口；
+    - 支持通过 Pydantic BaseModel 动态扩展 JSON Schema；
+    - 提供统一的流式执行接口（AsyncGenerator），同时兼容非流式函数。
 
-    - Register tool functions from MCP clients directly.
-    - Client-level tool functions removal.
+    **关于 MCP 客户端（MCP Clients）：**
 
-    About Agent skills:
+    - 直接从 MCP 客户端注册其暴露的工具函数；
+    - 支持按客户端名称批量移除已注册的工具函数。
 
-    - Register agent skills from the given directory.
-    - Provide prompt for the registered skills to the agent.
+    **关于 Agent Skill（智能体技能）：**
+
+    - 从指定目录扫描并注册技能（目录需含 SKILL.md 及 YAML Front Matter）；
+    - 自动生成技能说明 prompt，供 Agent 的系统提示词使用。
+
+    **核心属性：**
+        tools: 已注册工具函数的字典，key 为函数名。
+        groups: 工具组字典，key 为组名，value 为 ToolGroup 对象。
+        skills: 已注册 Agent Skill 的字典，key 为技能名。
     """
 
     _DEFAULT_AGENT_SKILL_INSTRUCTION = (
@@ -154,33 +248,41 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         agent_skill_instruction: str | None = None,
         agent_skill_template: str | None = None,
     ) -> None:
-        """Initialize the toolkit.
+        """初始化 Toolkit。
 
         Args:
             agent_skill_instruction (`str | None`, optional):
-                The instruction for agent skills in the system prompt. If not
-                provided, a default instruction will be used.
+                在系统提示词中介绍 Agent Skill 整体的说明文字。若不提供，
+                使用默认说明（_DEFAULT_AGENT_SKILL_INSTRUCTION）。
             agent_skill_template (`str | None`, optional):
-                The template to present one agent skill in the system prompt,
-                which should contain `{name}`, `{description}`, and `{dir}`
-                placeholders. If not provided, a default template will be used.
+                单个 Agent Skill 的展示模板，需包含 `{name}`、`{description}`、
+                `{dir}` 三个占位符。若不提供，使用默认模板
+                （_DEFAULT_AGENT_SKILL_TEMPLATE）。
         """
         super().__init__()
 
+        # 已注册工具函数字典，key 为函数名，value 为 RegisteredToolFunction 对象
         self.tools: dict[str, RegisteredToolFunction] = {}
+        # 工具组字典，key 为组名，value 为 ToolGroup 对象
+        # "basic" 组默认始终激活，无需在此显式创建
         self.groups: dict[str, ToolGroup] = {}
+        # 已注册 Agent Skill 字典，key 为技能名
         self.skills: dict[str, AgentSkill] = {}
-        self._middlewares: list = []  # Store registered middlewares
+        # 已注册中间件列表，按注册顺序存储，执行时逆序包裹
+        self._middlewares: list = []
 
+        # Agent Skill 提示词的总体说明
         self._agent_skill_instruction = (
             agent_skill_instruction or self._DEFAULT_AGENT_SKILL_INSTRUCTION
         )
+        # 单个 Agent Skill 的提示词模板
         self._agent_skill_template = (
             agent_skill_template or self._DEFAULT_AGENT_SKILL_TEMPLATE
         )
 
-        # This is an experimental feature to allow the tool function to be
-        # executed in an async way
+        # 实验性功能：异步工具执行的任务管理
+        # _async_tasks: 正在后台执行的 asyncio.Task，key 为 task_id
+        # _async_results: 已完成的异步任务结果，key 为 task_id
         self._async_tasks: dict[str, asyncio.Task] = {}
         self._async_results: dict[str, ToolResponse] = {}
 
@@ -191,20 +293,37 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         active: bool = False,
         notes: str | None = None,
     ) -> None:
-        """Create a tool group to organize tool functions
+        """创建一个工具组，用于对工具函数进行分组管理。
+
+        工具组机制设计思路：
+        - "basic" 组是内置的默认组，始终处于激活状态，所有工具函数默认归属其中；
+        - 自定义组初始默认为停用（active=False），可按需激活；
+        - 只有激活组中的工具函数才会出现在 get_json_schemas() 的返回结果中，
+          从而控制暴露给 LLM 的工具列表，节省上下文窗口。
 
         Args:
             group_name (`str`):
-                The name of the tool group.
+                工具组名称，不能与已有组名或 "basic" 重复。
             description (`str`):
-                The description of the tool group.
+                工具组描述，用于向 LLM 说明该组工具的用途。
             active (`bool`, defaults to `False`):
-                If the group is active, meaning the tool functions in this
-                group are included in the JSON schema.
+                初始激活状态。True 表示该组工具立即对 LLM 可见。
             notes (`str | None`, optional):
-                The notes used to remind the agent how to use the tool
-                functions properly, which can be combined into the system
-                prompt.
+                该组的使用注意事项，激活时可通过 get_activated_notes() 获取，
+                附加到系统提示词中提示 Agent 如何正确使用这些工具。
+
+        Raises:
+            ValueError: 若 group_name 已存在或为 "basic"。
+
+        Example::
+
+            toolkit = Toolkit()
+            toolkit.create_tool_group(
+                "search",
+                "Search related tools for web and database queries",
+                active=False,
+                notes="Always verify search results before using them.",
+            )
         """
         if group_name in self.groups or group_name == "basic":
             raise ValueError(
@@ -220,13 +339,26 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         )
 
     def update_tool_groups(self, group_names: list[str], active: bool) -> None:
-        """Update the activation status of the given tool groups.
+        """批量更新指定工具组的激活状态。
+
+        激活的组中的工具函数将出现在 get_json_schemas() 的返回结果中；
+        停用的组中的工具函数将被隐藏，LLM 无法感知和调用。
+
+        .. note:: "basic" 组始终激活，传入 "basic" 时会记录警告并跳过。
 
         Args:
             group_names (`list[str]`):
-                The list of tool group names to be updated.
+                要更新的工具组名称列表。
             active (`bool`):
-                If the tool groups should be activated or deactivated.
+                True 表示激活，False 表示停用。
+
+        Example::
+
+            # 激活 "search" 和 "code" 两个工具组
+            toolkit.update_tool_groups(["search", "code"], active=True)
+
+            # 停用所有自定义工具组
+            toolkit.update_tool_groups(list(toolkit.groups.keys()), active=False)
         """
 
         for group_name in group_names:
@@ -239,11 +371,26 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 self.groups[group_name].active = active
 
     def remove_tool_groups(self, group_names: str | list[str]) -> None:
-        """Remove tool functions from the toolkit by their group names.
+        """移除指定工具组及其下所有工具函数。
+
+        删除工具组时，该组内注册的所有工具函数也会一并从 self.tools 中删除。
+        "basic" 组不可删除。
 
         Args:
             group_names (`str | list[str]`):
-                The group names to be removed from the toolkit.
+                要删除的工具组名称，可以是单个字符串或字符串列表。
+
+        Raises:
+            TypeError: 若 group_names 不是字符串或字符串列表。
+            ValueError: 若尝试删除 "basic" 组。
+
+        Example::
+
+            # 删除 "search" 工具组及其所有工具函数
+            toolkit.remove_tool_groups("search")
+
+            # 批量删除多个工具组
+            toolkit.remove_tool_groups(["search", "code"])
         """
         if isinstance(group_names, str):
             group_names = [group_names]
@@ -264,7 +411,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         for group_name in group_names:
             self.groups.pop(group_name, None)
 
-        # Remove the tool functions in the given groups
+        # 同步删除属于这些组的工具函数
         tool_names = deepcopy(list(self.tools.keys()))
         for tool_name in tool_names:
             if self.tools[tool_name].group in group_names:
@@ -301,75 +448,106 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         ] = "raise",
         async_execution: bool = False,
     ) -> None:
-        """Register a tool function to the toolkit.
+        """向 Toolkit 注册一个工具函数，使其可被 LLM 感知和调用。
+
+        注册流程：
+        1. 校验 group_name 是否存在；
+        2. 根据函数类型（MCPToolFunction / partial / 普通函数）提取函数名、
+           原始函数对象和 JSON Schema；
+        3. 若提供了自定义 func_name / func_description，覆盖 schema 中的对应字段；
+        4. 从 JSON Schema 中移除 preset_kwargs 中的参数，避免暴露给 LLM；
+        5. 按 namesake_strategy 处理同名冲突；
+        6. 构建 RegisteredToolFunction 对象，写入 self.tools。
 
         Args:
             tool_func (`ToolFunction`):
-                The tool function, which can be async or sync, streaming or
-                not-streaming, but the response must be a `ToolResponse`
-                object.
+                工具函数，支持：同步函数、异步函数、同步/异步生成器函数
+                （流式返回），但返回值必须是 ToolResponse 对象或其生成器。
             group_name (`str | Literal["basic"]`, defaults to `"basic"`):
-                The belonging group of the tool function. Tools in "basic"
-                group is always included in the JSON schema, while the others
-                are only included when their group is active.
-            preset_kwargs (`dict[str, JSONSerializableObject] | None`, \
-            optional):
-                Preset arguments by the user, which will not be included in
-                the JSON schema, nor exposed to the agent.
+                工具所属分组。"basic" 组始终对 LLM 可见；自定义组只有激活时
+                才对 LLM 可见。
+            preset_kwargs (`dict[str, JSONSerializableObject] | None`, optional):
+                预置参数，由框架/开发者固定传入，不暴露给 LLM，也不出现在
+                JSON Schema 中。适合传入 API Key、数据库连接等固定参数。
             func_name (`str | None`, optional):
-                The custom function name, which should be consistent with the
-                name in function_description and json_schema (if provided).
-                By default, the function name will be extracted from the
-                function automatically.
+                自定义函数名称（覆盖函数的 __name__）。若提供，需与
+                func_description 和 json_schema 中的名称保持一致。
             func_description (`str | None`, optional):
-                The function description. If not provided, the description
-                will be extracted from the docstring automatically.
+                自定义函数描述（覆盖从 docstring 自动提取的描述）。
             json_schema (`dict | None`, optional):
-                Manually provided JSON schema for the tool function, which
-                should be `{"type": "function", "function": {"name":
-                "function_name": "xx", "description": "xx",
-                "parameters": {...}}}`
+                手动提供的完整 JSON Schema，格式为::
+
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "xxx",
+                            "description": "xxx",
+                            "parameters": {...}
+                        }
+                    }
+
+                若提供，将跳过自动从 docstring 解析的过程。
             include_long_description (`bool`, defaults to `True`):
-                When extracting function description from the docstring, if
-                the long description will be included.
+                自动解析 docstring 时，是否包含长描述（除第一行外的详细说明）。
             include_var_positional (`bool`, defaults to `False`):
-                Whether to include the variable positional arguments (`*args`)
-                in the function schema.
+                是否将 *args 参数包含到 JSON Schema 中。
             include_var_keyword (`bool`, defaults to `False`):
-                Whether to include the variable keyword arguments (`**kwargs`)
-                in the function schema.
-            postprocess_func (`(Callable[[ToolUseBlock, ToolResponse], \
-            ToolResponse | None] | Callable[[ToolUseBlock, ToolResponse], \
-            Awaitable[ToolResponse | None]]) | None`, optional):
-                A post-processing function that will be called after the tool
-                function is executed, taking the tool call block and tool
-                response as arguments. The function can be either sync or
-                async. If it returns `None`, the tool result will be
-                returned as is. If it returns a `ToolResponse`,
-                the returned block will be used as the final tool result.
-            namesake_strategy (`Literal['raise', 'override', 'skip', \
-            'rename']`, defaults to `'raise'`):
-                The strategy to handle the tool function name conflict:
-                - 'raise': raise a ValueError (default behavior).
-                - 'override': override the existing tool function with the new
-                  one.
-                - 'skip': skip the registration of the new tool function.
-                - 'rename': rename the new tool function by appending a random
-                  suffix to make it unique.
+                是否将 **kwargs 参数包含到 JSON Schema 中。
+            postprocess_func (`Callable | None`, optional):
+                工具执行完成后调用的后处理函数，接收 (ToolUseBlock, ToolResponse)
+                两个参数。若返回 None，使用原始结果；若返回 ToolResponse，
+                使用返回值替代原始结果。支持同步和异步两种形式。
+            namesake_strategy (`Literal['raise', 'override', 'skip', 'rename']`,
+            defaults to `'raise'`):
+                同名冲突处理策略：
+
+                - ``'raise'``（默认）：抛出 ValueError；
+                - ``'override'``：用新函数覆盖已有同名函数；
+                - ``'skip'``：跳过注册，保留已有函数；
+                - ``'rename'``：自动为新函数追加随机后缀以避免冲突。
             async_execution (`bool`, defaults to `False`):
-                If this tool function is executed in an async manner, a
-                reminder with task id will be sent to the agent, allowing the
-                agent to view, cancel or check the status of the async task.
-                **This is an experimental feature and may cause unexpected
-                issues, please use it with caution.**
+                **实验性功能**。若为 True，工具函数将在后台异步执行，
+                立即返回 task_id，Agent 可通过 view_task / wait_task /
+                cancel_task 查询或取消任务。
+
+        Raises:
+            ValueError: group_name 不存在，或同名冲突且策略为 'raise'。
+            AssertionError: 手动提供的 json_schema 格式不合法。
+
+        Example::
+
+            # 注册普通工具函数（自动从 docstring 解析 JSON Schema）
+            def search(query: str) -> ToolResponse:
+                \"\"\"Search the web.
+
+                Args:
+                    query (str): The search query.
+                \"\"\"
+                ...
+
+            toolkit.register_tool_function(search)
+
+            # 预置参数（api_key 不暴露给 LLM）
+            from functools import partial
+            toolkit.register_tool_function(
+                partial(search, api_key="secret"),
+                preset_kwargs={"api_key": "secret"},
+            )
+
+            # 注册到自定义分组，并指定同名策略
+            toolkit.register_tool_function(
+                search,
+                group_name="search_group",
+                namesake_strategy="override",
+            )
         """
-        # Arguments checking
+        # 校验 group_name 是否已创建（"basic" 为内置默认组，无需创建）
         if group_name not in self.groups and group_name != "basic":
             raise ValueError(
                 f"Tool group '{group_name}' not found.",
             )
 
-        # Check the manually provided JSON schema if provided
+        # 若手动提供了 JSON Schema，校验其格式合法性
         if json_schema:
             assert (
                 isinstance(json_schema, dict)
@@ -379,18 +557,19 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 and isinstance(json_schema["function"], dict)
             ), "Invalid JSON schema for the tool function."
 
-        # Handle MCP tool function and regular function respectively
+        # 根据函数类型分别处理：MCPToolFunction / partial / 普通函数
         mcp_name = None
         if isinstance(tool_func, MCPToolFunction):
+            # MCP 工具函数：直接使用其内置的名称和 JSON Schema
             input_func_name = tool_func.name
             original_func = tool_func.__call__
             json_schema = json_schema or tool_func.json_schema
             mcp_name = tool_func.mcp_name
 
         elif isinstance(tool_func, partial):
-            # partial function
+            # partial 函数：提取原始函数，将 args 转为 kwargs，合并到 preset_kwargs
             kwargs = tool_func.keywords
-            # Turn args into keyword arguments
+            # 将位置参数转换为关键字参数（按参数顺序映射）
             if tool_func.args:
                 param_names = list(
                     inspect.signature(tool_func.func).parameters.keys(),
@@ -406,6 +585,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
 
             input_func_name = tool_func.func.__name__
             original_func = tool_func.func
+            # 从原始函数的 docstring 解析 JSON Schema
             json_schema = json_schema or _parse_tool_function(
                 tool_func.func,
                 include_long_description=include_long_description,
@@ -414,9 +594,10 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
         else:
-            # normal function
+            # 普通函数（同步/异步/生成器）
             input_func_name = tool_func.__name__
             original_func = tool_func
+            # 从函数 docstring 自动解析 JSON Schema
             json_schema = json_schema or _parse_tool_function(
                 tool_func,
                 include_long_description=include_long_description,
@@ -424,26 +605,28 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 include_var_keyword=include_var_keyword,
             )
 
-        # Record the original function name if the func_name is given
+        # 若提供了自定义函数名，记录原始名称（用于后续追踪）
         original_name = input_func_name if func_name else None
 
-        # Use the given function name if provided
+        # 确定最终使用的函数名（自定义名 > 函数原名）
         func_name = func_name or input_func_name
 
-        # Always set the function name in json_schema
+        # 将函数名写入 JSON Schema（确保 schema 与注册名一致）
         json_schema["function"]["name"] = func_name
 
-        # Override the description if provided
+        # 若提供了自定义描述，覆盖 schema 中的描述
         if func_description:
             json_schema["function"]["description"] = func_description
 
-        # Remove the preset kwargs from the JSON schema
+        # 从 JSON Schema 的 properties 中移除 preset_kwargs 的参数
+        # （这些参数由框架固定传入，不需要暴露给 LLM）
         for arg_name in preset_kwargs or {}:
             if arg_name in json_schema["function"]["parameters"]["properties"]:
                 json_schema["function"]["parameters"]["properties"].pop(
                     arg_name,
                 )
 
+        # 同步从 required 列表中移除 preset_kwargs 的参数
         if "required" in json_schema["function"]["parameters"]:
             for arg_name in preset_kwargs or {}:
                 if (
@@ -454,10 +637,11 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                         arg_name,
                     )
 
-            # Remove the required field if it is empty
+            # 若 required 列表为空，移除该字段（保持 schema 整洁）
             if len(json_schema["function"]["parameters"]["required"]) == 0:
                 json_schema["function"]["parameters"].pop("required", None)
 
+        # 构建 RegisteredToolFunction 数据对象
         func_obj = RegisteredToolFunction(
             name=func_name,
             group=group_name,
@@ -472,14 +656,17 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             async_execution=async_execution,
         )
 
+        # 处理同名冲突：根据 namesake_strategy 决定如何处理
         if func_name in self.tools:
             if namesake_strategy == "raise":
+                # 默认策略：同名直接报错
                 raise ValueError(
                     f"A function with name '{func_name}' is already "
                     f"registered in the toolkit.",
                 )
 
             if namesake_strategy == "skip":
+                # 跳过注册，保留原有函数
                 logger.warning(
                     "A function with name '%s' is already "
                     "registered in the toolkit. Skipping registration.",
@@ -487,6 +674,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 )
 
             elif namesake_strategy == "override":
+                # 覆盖：用新函数替换旧函数
                 logger.warning(
                     "A function with name '%s' is already registered "
                     "in the toolkit. Overriding with the new function.",
@@ -495,6 +683,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 self.tools[func_name] = func_obj
 
             elif namesake_strategy == "rename":
+                # 重命名：追加随机短后缀，最多尝试 100 次确保唯一
                 new_func_name = func_name
                 for _ in range(100):
                     suffix = shortuuid.uuid()[:5]
@@ -502,7 +691,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     if new_func_name not in self.tools:
                         break
 
-                # Raise error if failed to find a unique name
+                # 100 次后仍未找到唯一名称，抛出运行时错误
                 if new_func_name in self.tools:
                     raise RuntimeError(
                         f"Failed to register tool function '{func_name}' with "
@@ -516,7 +705,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     new_func_name,
                 )
 
-                # Replace the function name with the new one
+                # 更新函数对象中的名称信息，确保 schema 与注册名一致
                 func_obj.original_name = original_name or func_name
                 func_obj.name = new_func_name
                 func_obj.json_schema["function"]["name"] = new_func_name
@@ -531,6 +720,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 )
 
         else:
+            # 无同名冲突，直接注册
             self.tools[func_name] = func_obj
 
     def remove_tool_function(
@@ -538,13 +728,24 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         tool_name: str,
         allow_not_exist: bool = True,
     ) -> None:
-        """Remove tool function from the toolkit by its name.
+        """按函数名从 Toolkit 中移除一个工具函数。
 
         Args:
             tool_name (`str`):
-                The name of the tool function to be removed.
-            allow_not_exist (`bool`):
-                Allow the tool function to not exist when removing.
+                要移除的工具函数名称。
+            allow_not_exist (`bool`, defaults to `True`):
+                若为 True，函数不存在时静默跳过；若为 False，不存在时抛出 ValueError。
+
+        Raises:
+            ValueError: 若 allow_not_exist=False 且函数不存在。
+
+        Example::
+
+            toolkit.remove_tool_function("search")
+            # 函数不存在时也不报错（allow_not_exist=True）
+
+            toolkit.remove_tool_function("search", allow_not_exist=False)
+            # 函数不存在时抛出 ValueError
         """
 
         if tool_name not in self.tools and not allow_not_exist:
@@ -558,17 +759,24 @@ Check "{dir}/SKILL.md" for how to use this skill"""
     def get_json_schemas(
         self,
     ) -> list[dict]:
-        """Get the JSON schemas from the tool functions that belong to the
-        active groups.
+        """获取当前激活工具组中所有工具函数的 JSON Schema 列表。
 
-        .. note:: The preset keyword arguments is removed from the JSON
-         schema, and the extended model is applied if it is set.
+        用途：将返回结果传给 LLM，让其了解当前可用工具的名称、描述和参数规范。
 
-        Example:
-            .. code-block:: JSON
-                :caption: Example of tool function JSON schemas
+        过滤规则：
+        - "basic" 组的工具始终包含；
+        - 自定义组只有处于激活状态（active=True）时，其工具才会被包含。
 
-                [
+        特殊处理：
+        - 若已注册 `reset_equipped_tools` 元工具，动态更新其 extended_model，
+          使其参数 schema 反映当前所有自定义工具组的最新状态。
+        - preset_kwargs 中的参数已在注册时从 schema 中移除，不会暴露给 LLM。
+        - 若工具设置了 extended_model（Pydantic BaseModel），其字段会合并到 schema 中。
+
+        Returns:
+            `list[dict]`:
+                工具函数 JSON Schema 列表，每个元素格式如下::
+
                     {
                         "type": "function",
                         "function": {
@@ -585,15 +793,16 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                                 "required": ["query"]
                             }
                         }
-                    },
-                    ...
-                ]
+                    }
 
-        Returns:
-            `list[dict]`:
-                A list of function JSON schemas.
+        Example::
+
+            toolkit.register_tool_function(search)
+            schemas = toolkit.get_json_schemas()
+            # 将 schemas 传入 LLM API 的 tools 参数
         """
-        # If meta tool is set here, update its extended model here
+        # 若注册了元工具 reset_equipped_tools，动态构建其参数 schema，
+        # 使每个自定义工具组成为一个 bool 参数
         if "reset_equipped_tools" in self.tools:
             fields = {}
             for group_name, group in self.groups.items():
@@ -612,6 +821,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 extended_model,
             )
 
+        # 返回所有激活工具的 extended_json_schema
         return [
             tool.extended_json_schema
             for tool in self.tools.values()
@@ -623,14 +833,33 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         func_name: str,
         model: Type[BaseModel] | None,
     ) -> None:
-        """Set the extended model for a tool function, so that the original
-        JSON schema will be extended.
+        """为指定工具函数设置 Pydantic BaseModel 扩展模型。
+
+        扩展模型的字段会被合并到工具的 JSON Schema 中（通过 extended_json_schema
+        属性），使工具可以接受更复杂的参数结构，同时保持原有参数不变。
+
+        使用场景：
+        - 动态更新工具的参数 schema（如 reset_equipped_tools 元工具）；
+        - 为工具添加额外的参数约束或说明（通过 Pydantic Field 的 description）。
 
         Args:
             func_name (`str`):
-                The name of the tool function.
-            model (`Union[Type[BaseModel], None]`):
-                The extended model to be set.
+                目标工具函数的名称，必须已在 Toolkit 中注册。
+            model (`Type[BaseModel] | None`):
+                要设置的 Pydantic BaseModel 子类。传入 None 可清除扩展模型。
+
+        Raises:
+            TypeError: 若 model 不是 BaseModel 的子类（且不为 None）。
+            ValueError: 若 func_name 对应的工具未注册。
+
+        Example::
+
+            from pydantic import BaseModel, Field
+
+            class ExtraParams(BaseModel):
+                verbose: bool = Field(default=False, description="Verbose mode")
+
+            toolkit.set_extended_model("my_tool", ExtraParams)
         """
         if model is not None and not issubclass(model, BaseModel):
             raise TypeError(
@@ -650,12 +879,20 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         self,
         client_names: list[str],
     ) -> None:
-        """Remove tool functions from the MCP clients by their names.
+        """按 MCP 客户端名称批量移除其注册的工具函数。
+
+        当某个 MCP 服务不再需要时，可通过此方法一次性清除该客户端贡献的全部工具函数。
 
         Args:
             client_names (`list[str]`):
-                The names of the MCP client, which used to initialize the
-                client instance.
+                MCP 客户端名称列表（即初始化客户端时使用的名称）。
+
+        Raises:
+            TypeError: 若 client_names 不是字符串列表。
+
+        Example::
+
+            await toolkit.remove_mcp_clients(["filesystem_mcp", "browser_mcp"])
         """
         if isinstance(client_names, str):
             client_names = [client_names]
@@ -671,6 +908,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         to_removed = []
         func_names = deepcopy(list(self.tools.keys()))
         for func_name in func_names:
+            # 若工具函数的 mcp_name 在要删除的客户端列表中，则移除
             if self.tools[func_name].mcp_name in client_names:
                 self.tools.pop(func_name)
                 to_removed.append(func_name)
@@ -693,25 +931,33 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         )
         | None,
     ) -> None:
-        """Execute a tool function in the background and store the result.
+        """在后台 asyncio Task 中执行工具函数，并将结果存入 _async_results。
 
-        This function handles both streaming and non-streaming tool functions.
-        For streaming functions (generators/async generators), it accumulates
-        all chunks into a single final ToolResponse.
+        这是 async_execution=True 时的内部实现，工作流程：
+        1. 调用工具原始函数（支持同步、异步、流式生成器三种形式）；
+        2. 对流式返回（Generator/AsyncGenerator），累积所有 chunk 为单个结果；
+        3. 若有 postprocess_func，对最终结果进行后处理；
+        4. 将最终结果存入 self._async_results[task_id]，并从 _async_tasks 中移除。
+
+        异常处理：
+        - MCP 调用错误：包装为包含错误信息的 ToolResponse；
+        - asyncio.CancelledError：包装为中断说明的 ToolResponse；
+        - 其他异常：包装为包含错误信息的 ToolResponse。
 
         Args:
             task_id (`str`):
-                The unique identifier for this async task.
+                该后台任务的唯一标识符（由 call_tool_function 生成）。
             tool_func (`RegisteredToolFunction`):
-                The registered tool function to execute.
+                要执行的已注册工具函数对象。
             kwargs (`dict`):
-                The keyword arguments to pass to the tool function.
+                传递给工具函数的关键字参数（已合并 preset_kwargs 和用户输入）。
             partial_postprocess_func (`Callable | None`):
-                Optional postprocess function to apply to the result.
+                已绑定 tool_call 的后处理函数（若无则为 None）。
         """
         try:
-            # Execute the tool function
+            # 根据函数类型选择调用方式
             if inspect.iscoroutinefunction(tool_func.original_func):
+                # 异步协程函数
                 try:
                     res = await tool_func.original_func(**kwargs)
                 except asyncio.CancelledError:
@@ -730,11 +976,11 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                         is_interrupted=True,
                     )
             else:
-                # When `tool_func.original_func` is Async generator function or
-                # Sync function
+                # 同步函数或异步生成器函数：直接调用（不 await）
                 res = tool_func.original_func(**kwargs)
 
         except mcp.shared.exceptions.McpError as e:
+            # MCP 框架级别的调用错误
             res = ToolResponse(
                 content=[
                     TextBlock(
@@ -745,6 +991,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
         except Exception as e:
+            # 其他未预期的异常
             res = ToolResponse(
                 content=[
                     TextBlock(
@@ -754,19 +1001,18 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 ],
             )
 
-        # Handle different return types and accumulate streaming results
+        # 累积流式结果或直接使用非流式结果
         final_result: ToolResponse = ToolResponse(content=[])
 
         try:
-            # If return an async generator - accumulate all chunks
             if isinstance(res, AsyncGenerator):
+                # 异步生成器：逐 chunk 累积所有内容
                 accumulated_content = []
                 last_chunk = None
                 async for chunk in res:
                     accumulated_content.extend(chunk.content)
                     last_chunk = chunk
 
-                # Create final accumulated response
                 final_result = ToolResponse(
                     content=accumulated_content,
                     stream=False,
@@ -776,15 +1022,14 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     else False,
                 )
 
-            # If return a sync generator - accumulate all chunks
             elif isinstance(res, Generator):
+                # 同步生成器：逐 chunk 累积所有内容
                 accumulated_content = []
                 last_chunk = None
                 for chunk in res:
                     accumulated_content.extend(chunk.content)
                     last_chunk = chunk
 
-                # Create final accumulated response
                 final_result = ToolResponse(
                     content=accumulated_content,
                     stream=False,
@@ -795,6 +1040,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 )
 
             elif isinstance(res, ToolResponse):
+                # 非流式：直接使用
                 final_result = res
 
             else:
@@ -805,7 +1051,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     f"but got {type(res)}.",
                 )
 
-            # Apply postprocess function if provided
+            # 若存在后处理函数，对最终结果进行处理
             if partial_postprocess_func:
                 from .._utils._common import _execute_async_or_sync_func
 
@@ -817,7 +1063,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     final_result = processed_result
 
         except asyncio.CancelledError:
-            # Handle cancellation during execution
+            # 执行过程中被取消
             final_result = ToolResponse(
                 content=[
                     TextBlock(
@@ -832,7 +1078,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
         except Exception as e:
-            # Handle any other errors during execution
+            # 执行过程中发生其他异常
             final_result = ToolResponse(
                 content=[
                     TextBlock(
@@ -843,7 +1089,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
         finally:
-            # Store the result and remove from active tasks
+            # 保存结果并清理任务记录
             self._async_results[task_id] = final_result
             if task_id in self._async_tasks:
                 self._async_tasks.pop(task_id)
@@ -854,19 +1100,44 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         self,
         tool_call: ToolUseBlock,
     ) -> AsyncGenerator[ToolResponse, None]:
-        """Execute the tool function by the `ToolUseBlock` and return the
-        tool response chunk in unified streaming mode, i.e. an async
-        generator of `ToolResponse` objects.
+        """执行工具函数并以统一流式接口（AsyncGenerator）返回结果。
 
-        .. note:: The tool response chunk is **accumulated**.
+        这是 Toolkit 的核心执行入口，由以下两个装饰器包裹：
+        - ``@trace_toolkit``：最外层，负责追踪/观测整个调用过程；
+        - ``@_apply_middlewares``：次外层，动态应用已注册的中间件链。
+
+        执行流程：
+        1. 检查工具是否存在，若不存在返回 FunctionNotFoundError；
+        2. 检查工具所在组是否激活，若未激活返回 FunctionInactiveError；
+        3. 合并 preset_kwargs 和用户输入参数；
+        4. 若 async_execution=True，将工具放入后台 Task，立即返回 task_id 提示；
+        5. 否则，直接执行工具并根据返回类型（AsyncGenerator/Generator/ToolResponse）
+           统一转换为 AsyncGenerator[ToolResponse, None] 流式接口返回。
+
+        .. note:: 返回的 ToolResponse chunk 是**累积式**的，即每次 yield 的 chunk
+                  包含到目前为止的所有内容，而非增量片段。
 
         Args:
             tool_call (`ToolUseBlock`):
-                A tool call block.
+                工具调用块，包含 name（函数名）和 input（参数字典）。
 
         Yields:
             `ToolResponse`:
-                The tool response chunk, in accumulative manner.
+                累积式工具响应 chunk。
+
+        Example::
+
+            import asyncio
+            from agentscope.message import ToolUseBlock
+
+            async def main():
+                tool_call = ToolUseBlock(
+                    type="tool_use", id="1", name="add", input={"a": 1, "b": 2}
+                )
+                async for resp in toolkit.call_tool_function(tool_call):
+                    print(resp)
+
+            asyncio.run(main())
         """
 
         # Check
@@ -908,16 +1179,15 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 None,
             )
 
-        # Prepare keyword arguments
+        # 合并 preset_kwargs（框架预置）与用户输入参数（LLM 提供）
         kwargs = {
             **tool_func.preset_kwargs,
             **(tool_call.get("input", {}) or {}),
         }
 
-        # Prepare postprocess function
+        # 准备后处理函数：使用 partial 绑定 tool_call，将签名从
+        # (ToolUseBlock, ToolResponse) → (ToolResponse)，方便后续统一调用
         if tool_func.postprocess_func:
-            # Type: partial wraps the postprocess_func with tool_call bound,
-            # reducing it from (ToolUseBlock, ToolResponse) to (ToolResponse)
             partial_postprocess_func: (
                 Callable[[ToolResponse], ToolResponse | None]
                 | Callable[[ToolResponse], Awaitable[ToolResponse | None]]
@@ -928,12 +1198,12 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         else:
             partial_postprocess_func = None
 
-        # Check if async execution is enabled
+        # 若开启了后台异步执行模式（实验性功能）
         if tool_func.async_execution:
-            # Generate a unique task ID
+            # 生成唯一任务 ID
             task_id = shortuuid.uuid()
 
-            # Create and store the background task
+            # 创建后台 asyncio Task 并存储（用于后续查询/取消）
             task = asyncio.create_task(
                 self._execute_tool_in_background(
                     task_id=task_id,
@@ -944,7 +1214,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
             self._async_tasks[task_id] = task
 
-            # Return a response with the task ID
+            # 立即返回 task_id 提示，告知 Agent 如何查询/等待/取消任务
             return _object_wrapper(
                 ToolResponse(
                     content=[
@@ -967,9 +1237,10 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 None,
             )
 
-        # Async function
+        # 同步/非后台执行：直接调用工具函数
         try:
             if inspect.iscoroutinefunction(tool_func.original_func):
+                # 异步协程函数：await 等待结果
                 try:
                     res = await tool_func.original_func(**kwargs)
                 except asyncio.CancelledError:
@@ -989,11 +1260,11 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                     )
 
             else:
-                # When `tool_func.original_func` is Async generator function or
-                # Sync function
+                # 同步函数或异步生成器函数：直接调用（不 await）
                 res = tool_func.original_func(**kwargs)
 
         except mcp.shared.exceptions.McpError as e:
+            # MCP 框架级别的错误
             res = ToolResponse(
                 content=[
                     TextBlock(
@@ -1004,6 +1275,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
         except Exception as e:
+            # 其他未预期的异常
             res = ToolResponse(
                 content=[
                     TextBlock(
@@ -1013,16 +1285,17 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 ],
             )
 
-        # Handle different return type
+        # 根据返回类型统一包装为 AsyncGenerator[ToolResponse, None]
 
-        # If return an async generator
+        # 异步生成器：使用专用包装器处理流式响应
         if isinstance(res, AsyncGenerator):
             return _async_generator_wrapper(res, partial_postprocess_func)
 
-        # If return a sync generator
+        # 同步生成器：使用专用包装器将其转为异步接口
         if isinstance(res, Generator):
             return _sync_generator_wrapper(res, partial_postprocess_func)
 
+        # 普通 ToolResponse：包装为单 chunk 的异步生成器
         if isinstance(res, ToolResponse):
             return _object_wrapper(res, partial_postprocess_func)
 
@@ -1057,41 +1330,50 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             "rename",
         ] = "raise",
     ) -> None:
-        """Register tool functions from an MCP client.
+        """从 MCP 客户端注册工具函数到 Toolkit。
+
+        连接到 MCP 服务后，遍历其提供的所有工具函数，按 enable_funcs /
+        disable_funcs 过滤后，依次调用 register_tool_function() 完成注册。
+
+        .. note:: 对于 StatefulClientBase 类型的客户端，必须先调用
+                  client.connect() 建立连接，否则抛出 RuntimeError。
 
         Args:
             mcp_client (`MCPClientBase`):
-                The MCP client instance to connect to the MCP server.
+                已连接的 MCP 客户端实例。
             group_name (`str`, defaults to `"basic"`):
-                The group name that the tool functions will be added to.
+                注册到的工具组名称。
             enable_funcs (`list[str] | None`, optional):
-                The functions to be added into the toolkit. If `None`, all
-                tool functions within the MCP servers will be added.
+                白名单：只注册列表中指定名称的工具函数。为 None 时注册全部。
             disable_funcs (`list[str] | None`, optional):
-                The functions that will be filtered out. If `None`, no
-                tool functions will be filtered out.
-            preset_kwargs_mapping: (`Optional[dict[str, dict[str, Any]]]`, \
-            defaults to `None`):
-                The preset keyword arguments mapping, whose keys are the tool
-                function names and values are the preset keyword arguments.
-            postprocess_func (`(Callable[[ToolUseBlock, ToolResponse], \
-            ToolResponse | None] | Callable[[ToolUseBlock, ToolResponse], \
-            Awaitable[ToolResponse | None]]) | None`, optional):
-                A post-processing function that will be called after the tool
-                function is executed, taking the tool call block and tool
-                response as arguments. The function can be either sync or
-                async. If it returns `None`, the tool result will be
-                returned as is. If it returns a `ToolResponse`,
-                the returned block will be used as the final tool result.
-            namesake_strategy (`Literal['raise', 'override', 'skip', \
-            'rename']`, defaults to `'raise'`):
-                The strategy to handle the tool function name conflict:
-                - 'raise': raise a ValueError (default behavior).
-                - 'override': override the existing tool function with the new
-                  one.
-                - 'skip': skip the registration of the new tool function.
-                - 'rename': rename the new tool function by appending a random
-                  suffix to make it unique.
+                黑名单：排除列表中指定名称的工具函数。为 None 时不排除任何函数。
+                注意：enable_funcs 与 disable_funcs 不能同时包含同一函数名。
+            preset_kwargs_mapping (`dict[str, dict[str, Any]] | None`, optional):
+                按工具函数名指定各自的预置参数，key 为函数名，value 为参数字典。
+            postprocess_func (`Callable | None`, optional):
+                应用于所有注册工具的统一后处理函数。
+            namesake_strategy (`Literal['raise', 'override', 'skip', 'rename']`,
+            defaults to `'raise'`):
+                同名冲突处理策略，同 register_tool_function() 的同名参数。
+
+        Raises:
+            RuntimeError: 若 mcp_client 为 StatefulClientBase 且未连接。
+            AssertionError: 若 enable_funcs 与 disable_funcs 有交集。
+
+        Example::
+
+            import asyncio
+            from agentscope.mcp import StdioMCPClient
+
+            async def main():
+                client = StdioMCPClient("my_mcp", ...)
+                await client.connect()
+                await toolkit.register_mcp_client(
+                    client,
+                    enable_funcs=["read_file", "write_file"],
+                )
+
+            asyncio.run(main())
         """
         if (
             isinstance(mcp_client, StatefulClientBase)
@@ -1102,7 +1384,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 "`connect()` method first.",
             )
 
-        # Check arguments for enable_funcs and disabled_funcs
+        # 校验 enable_funcs 与 disable_funcs 的格式及不重叠约束
         if enable_funcs is not None and disable_funcs is not None:
             assert isinstance(enable_funcs, list) and all(
                 isinstance(_, str) for _ in enable_funcs
@@ -1136,24 +1418,23 @@ Check "{dir}/SKILL.md" for how to use this skill"""
 
         tool_names = []
         for mcp_tool in await mcp_client.list_tools():
-            # Skip the functions that are not in the enable_funcs if
-            # enable_funcs is not None
+            # 白名单过滤：只注册 enable_funcs 中的工具（若指定）
             if enable_funcs is not None and mcp_tool.name not in enable_funcs:
                 continue
 
-            # Skip the disabled functions
+            # 黑名单过滤：跳过 disable_funcs 中的工具（若指定）
             if disable_funcs is not None and mcp_tool.name in disable_funcs:
                 continue
 
             tool_names.append(mcp_tool.name)
 
-            # Obtain callable function object
+            # 获取该工具对应的可调用函数对象（已包装为返回 ToolResponse 的形式）
             func_obj = await mcp_client.get_callable_function(
                 func_name=mcp_tool.name,
                 wrap_tool_result=True,
             )
 
-            # Prepare preset kwargs
+            # 从 preset_kwargs_mapping 中提取该工具的预置参数（若有）
             preset_kwargs = None
             if preset_kwargs_mapping is not None:
                 preset_kwargs = preset_kwargs_mapping.get(mcp_tool.name, {})
@@ -1173,11 +1454,21 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         )
 
     def state_dict(self) -> dict[str, Any]:
-        """Get the state dictionary of the toolkit.
+        """导出 Toolkit 的状态字典（仅保存各工具组的激活状态）。
+
+        注意：工具函数本身不进行序列化（函数对象无法序列化），只保存
+        哪些工具组处于激活状态。恢复时需先重新注册工具函数，再调用
+        load_state_dict() 恢复工具组激活状态。
 
         Returns:
             `dict[str, Any]`:
-                A dictionary containing the active tool group names.
+                格式为 ``{"active_groups": ["group_a", "group_b", ...]}``,
+                值为当前激活的工具组名称列表。
+
+        Example::
+
+            state = toolkit.state_dict()
+            # state => {"active_groups": ["search", "code"]}
         """
         return {
             "active_groups": [
@@ -1190,15 +1481,27 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         state_dict: dict[str, Any],
         strict: bool = True,
     ) -> None:
-        """Load the state dictionary into the toolkit.
+        """从状态字典中恢复各工具组的激活状态。
+
+        使用场景：Agent 会话恢复时，先重新注册所有工具函数，再调用此方法
+        恢复工具组的激活/停用状态。
 
         Args:
             state_dict (`dict`):
-                The state dictionary to load, which should have "active_groups"
-                key and its value must be a list of group names.
+                状态字典，格式须为 ``{"active_groups": [...]}``,
+                其中 active_groups 为激活组名称列表。
             strict (`bool`, defaults to `True`):
-                If `True`, raises an error if any key in the module is not
-                found in the state_dict. If `False`, skips missing keys.
+                若为 True，state_dict 中出现非 "active_groups" 的额外 key
+                时抛出 ValueError。
+
+        Raises:
+            ValueError: state_dict 格式不合法，或 strict=True 且包含额外 key。
+
+        Example::
+
+            state = {"active_groups": ["search"]}
+            toolkit.load_state_dict(state)
+            # "search" 组将被激活，其他组将被停用
         """
         if (
             not isinstance(state_dict, dict)
@@ -1218,6 +1521,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 "is expected.",
             )
 
+        # 依据 active_groups 列表恢复每个组的激活状态
         for group_name, group in self.groups.items():
             if group_name in state_dict["active_groups"]:
                 group.active = True
@@ -1225,12 +1529,25 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 group.active = False
 
     def get_activated_notes(self) -> str:
-        """Get the notes from the active tool groups, which can be used to
-        construct the system prompt for the agent.
+        """获取当前所有激活工具组的使用注意事项，用于构建系统提示词。
+
+        遍历所有激活且有 notes 的工具组，将其 notes 组合为统一的提示文本。
+        该文本可附加到 Agent 的系统提示词中，指导 Agent 正确使用这些工具。
 
         Returns:
             `str`:
-                The combined notes from the active tool groups.
+                所有激活工具组 notes 的拼接字符串。若无激活组或均无 notes，
+                则返回空字符串。
+
+        Example::
+
+            toolkit.create_tool_group(
+                "code", "Code execution tools",
+                notes="Always sandbox code before running."
+            )
+            toolkit.update_tool_groups(["code"], active=True)
+            notes = toolkit.get_activated_notes()
+            # notes => "## About Tool Group 'code'\nAlways sandbox..."
         """
         collected_notes = []
         for group_name, group in self.groups.items():
@@ -1243,21 +1560,31 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         return "\n".join(collected_notes)
 
     def reset_equipped_tools(self, **kwargs: Any) -> ToolResponse:
-        """This function allows you to activate or deactivate tool groups
-        dynamically based on your current task requirements.
-        **Important: Each call sets the absolute final state of ALL tool
-        groups, not incremental changes**. Any group not explicitly set to True
-        will be deactivated, regardless of its previous state.
+        """供 Agent 动态切换工具组激活状态的元工具函数。
 
-        **Best practice**: Actively manage your tool groups——activate only
-        what you need for the current task, and promptly deactivate groups as
-        soon as they are no longer needed to conserve context space.
+        这是一个特殊的工具函数（元工具），Agent 可以通过调用它来自主管理
+        当前任务所需的工具组。每次调用都会**完整重置**所有工具组的状态：
+        - 未在参数中显式设为 True 的工具组都会被停用；
+        - 这是绝对状态设置，而非增量变更。
 
-        The function will return the usage instructions for the activated tool
-        groups, which you **MUST pay attention to and follow**. You can also
-        reuse this function to check the notes of the tool groups."""
+        **使用建议**：按需激活，用完即停用，以节省 LLM 上下文窗口空间。
 
-        # Deactivate all tool groups first
+        参数（通过 **kwargs 传入）：
+            每个已注册的自定义工具组名称作为 key，bool 值作为 value。
+            True 表示激活该组，False 或不传表示停用。
+
+        Returns:
+            `ToolResponse`:
+                包含当前激活组的名称及各组注意事项的文本响应。
+                若所有组均已停用，返回提示说明。
+
+        Example::
+
+            # 仅激活 "search" 组（"code" 组将被停用）
+            toolkit.reset_equipped_tools(search=True, code=False)
+        """
+
+        # 第一步：将所有工具组全部停用（确保完整重置状态）
         self.update_tool_groups(list(self.groups.keys()), active=False)
 
         to_activate = []
@@ -1307,13 +1634,22 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         )
 
     def clear(self) -> None:
-        """Clear the toolkit, removing all tool functions and groups."""
+        """清空 Toolkit，移除所有已注册的工具函数和工具组。
+
+        注意：此操作不可逆，清空后需重新注册工具函数和工具组。
+        """
         self.tools.clear()
         self.groups.clear()
 
     def _validate_tool_function(self, func_name: str) -> None:
-        """Check if the tool function already registered in the toolkit. If
-        so, raise a ValueError."""
+        """检查指定名称的工具函数是否已注册，若已注册则抛出 ValueError。
+
+        Args:
+            func_name (`str`): 要检查的工具函数名称。
+
+        Raises:
+            ValueError: 若该名称已注册。
+        """
         if func_name in self.tools:
             raise ValueError(
                 f"A function with name '{func_name}' is already registered "
@@ -1324,31 +1660,45 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         self,
         skill_dir: str,
     ) -> None:
-        """Register agent skills from a given directory. This function will
-        scan the directory, read metadata from the SKILL.md file, and add
-        it to the skill related prompt. Developers can obtain the
-        skills-related prompt by calling `toolkit.get_agent_skill_prompt()`.
+        """从指定目录注册一个 Agent Skill（智能体技能）。
 
-        .. note:: This directory
-         - Must include a SKILL.md file at the top level
-         - The SKILL.md must have a YAML Front Matter including `name` and
-            `description` fields
-         - All files must specify a common root directory in their paths
+        注册流程：
+        1. 校验目录存在；
+        2. 检查目录中是否存在 SKILL.md 文件；
+        3. 从 SKILL.md 的 YAML Front Matter 中读取 name 和 description；
+        4. 将技能信息添加到 self.skills，并可通过 get_agent_skill_prompt()
+           获取汇总的技能提示词，附加到 Agent 系统提示词中。
+
+        .. note:: 技能目录要求：
+
+         - 顶层必须包含 SKILL.md 文件；
+         - SKILL.md 必须有 YAML Front Matter，包含 ``name`` 和 ``description``
+           两个字段；
+         - 技能名称（name）在 Toolkit 中必须唯一。
 
         Args:
             skill_dir (`str`):
-                The path to the skill directory.
+                技能目录的路径（绝对路径或相对路径均可）。
+
+        Raises:
+            ValueError: 目录不存在、无 SKILL.md 或 Front Matter 缺少必要字段。
+
+        Example::
+
+            toolkit.register_agent_skill("/path/to/my_skill")
+            prompt = toolkit.get_agent_skill_prompt()
+            # 将 prompt 附加到 Agent 系统提示词中
         """
         import frontmatter
 
-        # Check the skill directory
+        # 检查目录是否存在
         if not os.path.isdir(skill_dir):
             raise ValueError(
                 f"The skill directory '{skill_dir}' does not exist or is "
                 "not a directory.",
             )
 
-        # Check SKILL.md file
+        # 检查 SKILL.md 文件是否存在
         path_skill_md = os.path.join(skill_dir, "SKILL.md")
         if not os.path.isfile(path_skill_md):
             raise ValueError(
@@ -1356,7 +1706,7 @@ Check "{dir}/SKILL.md" for how to use this skill"""
                 "SKILL.md file at the top level.",
             )
 
-        # Check YAML Front Matter
+        # 解析 SKILL.md 的 YAML Front Matter，提取 name 和 description
         with open(path_skill_md, "r", encoding="utf-8") as f:
             post = frontmatter.load(f)
 
@@ -1389,11 +1739,17 @@ Check "{dir}/SKILL.md" for how to use this skill"""
         )
 
     def remove_agent_skill(self, name: str) -> None:
-        """Remove an agent skill by its name.
+        """按名称移除已注册的 Agent Skill。
+
+        若技能不存在，只记录警告日志，不抛出异常。
 
         Args:
             name (`str`):
-                The name of the agent skill to be removed.
+                要移除的技能名称（与 SKILL.md Front Matter 中的 name 一致）。
+
+        Example::
+
+            toolkit.remove_agent_skill("my_skill")
         """
         if name in self.skills:
             self.skills.pop(name)
@@ -1404,19 +1760,24 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             )
 
     def get_agent_skill_prompt(self) -> str | None:
-        """Get the prompt for all registered agent skills, which can be
-        attached to the system prompt for the agent.
+        """生成所有已注册 Agent Skill 的汇总提示词，供附加到 Agent 系统提示词中。
 
-        The prompt is consisted of an overall instruction and the detailed
-        descriptions of each skill, including its name, description, and
-        directory.
+        提示词结构：
+        1. 整体说明（_agent_skill_instruction）；
+        2. 每个技能的展示块（由 _agent_skill_template 格式化，含名称、描述、目录）。
 
-        .. note:: If no skill is registered, None will be returned.
+        .. note:: 若无已注册技能，返回 None。
 
         Returns:
             `str | None`:
-                The combined prompt for all registered agent skills, or None
-                if no skill is registered.
+                汇总后的技能提示词字符串，或 None（无技能时）。
+
+        Example::
+
+            toolkit.register_agent_skill("/skills/my_skill")
+            prompt = toolkit.get_agent_skill_prompt()
+            # 将 prompt 加入 Agent 系统提示词
+            system_prompt = base_prompt + "\n" + (prompt or "")
         """
         if len(self.skills) == 0:
             return None
@@ -1441,109 +1802,80 @@ Check "{dir}/SKILL.md" for how to use this skill"""
             | AsyncGenerator[ToolResponse, None],
         ],
     ) -> None:
-        """Register an onion-style middleware for the `call_tool_function`,
-        which will wrap around the `call_tool_function` method, allowing
-        pre-processing, post-processing, or even skipping the execution of
-        the tool function.
+        """注册洋葱模型中间件，在 call_tool_function 执行前后注入自定义逻辑。
 
-        The middleware follows an onion model, where each registered
-        middleware wraps around the previous one, forming layers. The
-        middleware can:
+        中间件机制：
+        - 每次注册的中间件会追加到 _middlewares 列表；
+        - 执行时，_apply_middlewares 装饰器以逆序包裹，形成洋葱模型调用链；
+        - 先注册的中间件位于洋葱外层（先执行前处理，后执行后处理）。
 
-        - Perform pre-processing before calling the tool function
-        - Intercept and modify each ToolResponse chunk
-        - Perform post-processing after the tool function completes
-        - Skip the tool function execution entirely
+        中间件函数签名：
+            ``async def middleware(kwargs: dict, next_handler: Callable)
+            -> AsyncGenerator[ToolResponse, None]``
 
-        The middleware function should accept a ``kwargs`` dict as the first
-        parameter and ``next_handler`` as the second parameter. The ``kwargs``
-        dict currently contains:
+        - ``kwargs`` 当前包含：``tool_call`` (ToolUseBlock)；
+        - 调用 ``next_handler(**kwargs)`` 继续执行下一层；
+        - 可在 yield 前后分别实现前处理和后处理；
+        - 也可不调用 next_handler，直接 yield 自定义响应以拦截工具执行。
 
-        - ``tool_call`` (`ToolUseBlock`): The tool call request
-
-        When calling ``next_handler``, pass ``**kwargs`` to unpack the dict.
-
-        Example:
-            .. code-block:: python
-
-                # Simple direct consumption style (recommended)
-                async def my_middleware(
-                    kwargs: dict,
-                    next_handler: Callable,
-                ) -> AsyncGenerator[ToolResponse, None]:
-                    # Access the tool call
-                    tool_call = kwargs["tool_call"]
-
-                    # Pre-processing
-                    print(f"Calling tool: {tool_call['name']}")
-
-                    # Call next handler with **kwargs
-                    async for response in await next_handler(**kwargs):
-                        # Intercept and modify response if needed
-                        yield response
-
-                    # Post-processing after tool completes
-                    print(f"Tool {tool_call['name']} completed")
-
-                toolkit.register_middleware(my_middleware)
-
-            .. code-block:: python
-
-                # Alternative: Skip execution based on conditions
-                async def my_middleware(
-                    kwargs: dict,
-                    next_handler: Callable,
-                ) -> AsyncGenerator[ToolResponse, None]:
-                    tool_call = kwargs["tool_call"]
-
-                    # Pre-processing
-                    if not is_authorized(tool_call):
-                        # Skip execution and return error directly
-                        yield ToolResponse(
-                            content=[
-                                TextBlock(
-                                    type="text",
-                                    text="Unauthorized",
-                                ),
-                            ],
-                        )
-                        return
-
-                    # Call next handler with **kwargs
-                    async for response in await next_handler(**kwargs):
-                        yield response
-
-                toolkit.register_middleware(my_middleware)
+        .. note:: 中间件链在 @_apply_middlewares 内应用，@trace_toolkit 始终
+                  位于最外层以保证完整的可观测性。
 
         Args:
-            middleware (`Callable[..., Coroutine[Any, Any, \
-AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
-                The middleware function that accepts ``kwargs`` (dict) and
-                ``next_handler`` (Callable), and returns a coroutine that
-                yields AsyncGenerator of ToolResponse objects. The ``kwargs``
-                dict currently includes ``tool_call`` (ToolUseBlock), and may
-                include additional context in future versions.
+            middleware (`Callable`):
+                中间件函数，接受 ``kwargs`` (dict) 和 ``next_handler``
+                (Callable) 两个参数，返回 AsyncGenerator[ToolResponse, None]。
 
-        .. note:: The middleware chain is applied inside the
-        `call_tool_function` via the `@apply_middlewares` decorator. This
-        ensures that the `@trace_toolkit` decorator remains at the outermost
-        layer for complete observability.
+        Example::
+
+            # 日志中间件（推荐写法）
+            async def logging_middleware(
+                kwargs: dict,
+                next_handler: Callable,
+            ) -> AsyncGenerator[ToolResponse, None]:
+                tool_call = kwargs["tool_call"]
+                print(f"Calling: {tool_call['name']}")
+                async for resp in await next_handler(**kwargs):
+                    yield resp
+                print(f"Done: {tool_call['name']}")
+
+            toolkit.register_middleware(logging_middleware)
+
+            # 权限拦截中间件
+            async def auth_middleware(
+                kwargs: dict,
+                next_handler: Callable,
+            ) -> AsyncGenerator[ToolResponse, None]:
+                if not is_authorized(kwargs["tool_call"]):
+                    yield ToolResponse(
+                        content=[TextBlock(type="text", text="Unauthorized")]
+                    )
+                    return
+                async for resp in await next_handler(**kwargs):
+                    yield resp
+
+            toolkit.register_middleware(auth_middleware)
         """
-        # Simply append the middleware to the list
-        # The @apply_middlewares decorator will handle the execution
+        # 将中间件追加到列表，@_apply_middlewares 装饰器在执行时动态构建调用链
         self._middlewares.append(middleware)
 
     async def view_task(self, task_id: str) -> ToolResponse:
-        """View the status of an async tool task by its task ID.
+        """查询后台异步工具任务的执行状态。
+
+        该方法供 Agent 调用，用于检查 async_execution=True 模式下创建的
+        后台任务是否已完成。
+
+        - 若任务仍在运行（在 _async_tasks 中），返回「still running」提示；
+        - 若任务已完成（在 _async_results 中），返回结果并从 _async_results 中移除；
+        - 若 task_id 不存在，返回 InvalidTaskIdError 提示。
 
         Args:
             task_id (`str`):
-                The ID of the async tool task.
+                由 call_tool_function 生成的后台任务唯一标识符。
 
         Returns:
             `ToolResponse`:
-                The tool response containing the status information of the
-                async task.
+                任务状态说明或任务执行结果。
         """
         if (
             task_id not in self._async_tasks
@@ -1569,20 +1901,23 @@ AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
                 ],
             )
 
-        # If the task is completed, return the result or error
+        # 任务已完成，返回结果并从缓存中移除
         return self._async_results.pop(task_id)
 
     async def cancel_task(self, task_id: str) -> ToolResponse:
-        """Cancel an async tool task by its task ID.
+        """取消正在后台执行的异步工具任务。
+
+        - 若任务仍在运行，调用 asyncio.Task.cancel() 取消，并从 _async_tasks 移除；
+        - 若任务已完成，无法取消，返回相应提示；
+        - 若 task_id 不存在，返回 InvalidTaskIdError 提示。
 
         Args:
             task_id (`str`):
-                The ID of the async tool task.
+                要取消的后台任务唯一标识符。
 
         Returns:
             `ToolResponse`:
-                The tool response indicating whether the cancellation was
-                successful.
+                取消结果说明。
         """
         if (
             task_id not in self._async_tasks
@@ -1609,7 +1944,7 @@ AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
                 ],
             )
 
-        # Cancel the running task
+        # 取消正在运行的 asyncio Task，并从 _async_tasks 中移除
         task = self._async_tasks.pop(task_id)
         task.cancel()
 
@@ -1627,21 +1962,28 @@ AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
         task_id: str,
         timeout: float = 10,
     ) -> ToolResponse:
-        """Wait for an async tool execution to complete by its task ID. Note
-        the timeout shouldn't be too large, you can check the task status
-        by this tool every short period of time to avoid long waiting time.
+        """等待后台异步工具任务完成，支持超时控制。
+
+        该方法供 Agent 调用，阻塞等待指定任务完成或超时。
+
+        .. note:: 建议 timeout 不要设得过大，可以多次轮询（view_task）来
+                  避免长时间阻塞。
+
+        - 若任务已完成（在 _async_results 中），立即返回结果；
+        - 若任务仍在运行，等待最多 timeout 秒；
+          - 若超时仍未完成，返回超时提示（任务继续在后台运行）；
+          - 若在 timeout 内完成，返回执行结果；
+        - 若 task_id 不存在，返回 InvalidTaskIdError 提示。
 
         Args:
             task_id (`str`):
-                The ID of the async tool task.
+                要等待的后台任务唯一标识符。
             timeout (`float`, defaults to `10`):
-                The maximum time to wait for the task to complete, in seconds.
+                最长等待时间（秒）。超时后返回提示但不取消任务。
 
         Returns:
             `ToolResponse`:
-                The tool response containing the result of the async task if
-                it completes within the timeout, or an error message if the
-                task is still running after the timeout.
+                任务执行结果，或超时/错误提示。
         """
         if (
             task_id not in self._async_tasks
@@ -1657,10 +1999,11 @@ AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
                 ],
             )
 
+        # 若任务已完成，直接返回缓存的结果
         if task_id in self._async_results:
             return self._async_results.pop(task_id)
 
-        # Wait for the running task to complete or timeout
+        # 等待任务完成或超时（使用 shield 防止被外部取消）
         task = self._async_tasks[task_id]
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
@@ -1675,5 +2018,5 @@ AsyncGenerator[ToolResponse, None]] | AsyncGenerator[ToolResponse, None]]`):
                 ],
             )
 
-        # If the task is completed, return the result or error
+        # 等待结束后返回任务结果
         return self._async_results.pop(task_id)

@@ -1,5 +1,152 @@
 # -*- coding: utf-8 -*-
-"""The redis based memory storage implementation."""
+"""The redis based memory storage implementation.
+
+文件概述
+========
+该文件实现了基于 Redis 的工作记忆（Working Memory）存储后端 RedisMemory，
+是 InMemoryMemory（纯内存存储）的**持久化、分布式替代方案**。
+
+与 InMemoryMemory 的核心区别
+============================
+| 特性          | InMemoryMemory        | RedisMemory               |
+|---------------|-----------------------|---------------------------|
+| 存储位置      | Python 进程内存       | Redis 服务器               |
+| 持久化        | 进程退出即丢失        | 可持久化，支持 TTL         |
+| 多进程/分布式 | 不支持                | 天然支持                   |
+| 多租户隔离    | 单实例                | user_id + session_id 隔离  |
+| 性能          | O(n) 线性扫描         | Pipeline 批量操作优化       |
+| 安装依赖      | 无需额外依赖          | pip install redis[async]   |
+
+Redis 数据结构设计
+==================
+每条消息和标签在 Redis 中使用以下 5 种 key 类型存储：
+
+1. **Session List**（Redis List，有序）
+   key: `[prefix]user_id:{uid}:session:{sid}:messages`
+   value: 按时间顺序存储的 msg_id 列表（用 rpush 追加）
+   作用: 维护会话内消息的插入顺序
+
+2. **Message Data**（Redis String，JSON 序列化）
+   key: `[prefix]user_id:{uid}:session:{sid}:msg:{msg_id}`
+   value: Msg.to_dict() 序列化后的 JSON 字符串
+   作用: 按 msg_id 快速读取单条消息内容
+
+3. **Mark List**（Redis List，每个 mark 一个）
+   key: `[prefix]user_id:{uid}:session:{sid}:mark:{mark_name}`
+   value: 属于该 mark 的 msg_id 列表
+   作用: 支持 get_memory(mark=...) 按标签过滤消息
+
+4. **Marks Index**（Redis Set）
+   key: `[prefix]user_id:{uid}:session:{sid}:marks_index`
+   value: 所有 mark 名称的集合
+   作用: O(1) 快速获取所有 mark 列表，避免 SCAN 全量扫描
+   注意: 新增功能，旧数据需通过 _scan_and_migrate_marks() 迁移
+
+5. **_compressed_summary**（继承自 MemoryBase/StateModule，存于 Python 内存）
+   不持久化到 Redis，Agent 重启后需重新设置
+
+数据关系图
+==========
+    Session List             Message Data
+    [msg1, msg2, msg3]  →   msg1: {name, content, ...}
+                         →   msg2: {name, content, ...}
+                         →   msg3: {name, content, ...}
+
+    Mark List "round_1"     Marks Index
+    [msg1, msg2]         ←  {"round_1", "round_2"}
+    Mark List "round_2"
+    [msg3]
+
+多租户隔离
+==========
+每个 RedisMemory 实例绑定一个 (user_id, session_id) 对，
+所有 key 均以此为命名空间，跨用户/跨会话操作被设计上隔离。
+
+Pipeline 批量操作
+=================
+大多数写操作（add/delete/clear/update_messages_mark）使用 Redis Pipeline
+将多个命令打包后一次性发送，显著减少网络往返（RTT），保证原子性。
+
+滑动 TTL（key_ttl）
+===================
+若初始化时设置 key_ttl，每次读写操作后会自动刷新会话内所有 key 的过期时间，
+实现"滑动窗口"式过期：只要会话持续活跃就不会过期。注意大会话慎用（SCAN 开销）。
+
+调用链路
+========
+Agent（_base.py）
+    └─ memory: MemoryBase（接口层）
+        └─ RedisMemory（本文件，Redis 实现）
+            ├─ get_memory()   ← 在每轮 LLM 调用前获取上下文消息
+            ├─ add()          ← 在工具调用/消息产生后追加消息
+            ├─ delete()       ← 删除特定消息（如工具调用 step 清理）
+            ├─ delete_by_mark() ← 按轮次标签批量清理
+            ├─ update_messages_mark() ← 标签升档/降档
+            ├─ clear()        ← 会话重置
+            └─ size()         ← 统计当前上下文大小
+
+使用示例
+========
+    import asyncio
+    from agentscope.memory._working_memory._redis_memory import RedisMemory
+    from agentscope.message import Msg
+
+    async def main():
+        # 初始化（连接 Redis）
+        async with RedisMemory(
+            session_id="session_001",
+            user_id="user_alice",
+            host="localhost",
+            port=6379,
+            key_prefix="myapp:",        # 多 App 隔离前缀
+            key_ttl=3600,               # 1 小时不活跃后自动过期
+        ) as memory:
+
+            # 添加消息
+            msg1 = Msg("user", "Hello!", "user")
+            msg2 = Msg("assistant", "Hi Alice!", "assistant")
+            await memory.add([msg1, msg2])
+
+            # 添加带标签的消息（用于轮次管理）
+            msg3 = Msg("user", "What's 1+1?", "user")
+            await memory.add(msg3, marks="round_1")
+
+            # 获取全部消息
+            all_msgs = await memory.get_memory()
+
+            # 按标签获取
+            round1_msgs = await memory.get_memory(mark="round_1")
+
+            # 排除某标签
+            non_round1 = await memory.get_memory(exclude_mark="round_1")
+
+            # 标签迁移：round_1 → round_2
+            await memory.update_messages_mark(new_mark="round_2", old_mark="round_1")
+
+            # 按标签批量删除
+            await memory.delete_by_mark("round_2")
+
+            # 按 ID 删除
+            await memory.delete([msg1.id])
+
+            # 查看消息数量
+            count = await memory.size()  # => 1 (只剩 msg2)
+
+            # 清空当前会话
+            await memory.clear()
+
+    asyncio.run(main())
+
+    # 外部连接池共享（生产环境推荐）
+    import redis.asyncio as redis
+
+    pool = redis.ConnectionPool(host="localhost", port=6379, db=0)
+    memory = RedisMemory(
+        session_id="s1",
+        user_id="u1",
+        connection_pool=pool,  # 多个实例共享同一连接池
+    )
+"""
 import json
 from typing import Any, TYPE_CHECKING
 
@@ -16,6 +163,11 @@ else:
 class RedisMemory(MemoryBase):
     """Redis memory storage implementation, which supports session and user
     context.
+
+    核心设计约束：
+    - 每个实例仅操作自己的 (user_id, session_id) 命名空间；
+    - 跨会话/跨用户操作不支持（设计上不允许）；
+    - 所有 key 可选 key_prefix 前缀，用于多 App / 多环境隔离。
 
     .. note:: All the operations in this class are within a specific session
      and user context, identified by `session_id` and `user_id`. Cross-session
@@ -41,24 +193,35 @@ class RedisMemory(MemoryBase):
     """
 
     SESSION_KEY = "user_id:{user_id}:session:{session_id}:messages"
-    """Redis key pattern (without prefix) for storing message IDs (ordered) for
+    """Redis List key：按插入顺序存储该会话的所有 msg_id。
+    用于 get_memory(mark=None) 时获取完整有序消息列表。
+    Redis key pattern (without prefix) for storing message IDs (ordered) for
     a specific session.
     """
 
     SESSION_PATTERN = "user_id:{user_id}:session:{session_id}:*"
-    """Redis key pattern (without prefix) for scanning all keys belong to
+    """Redis SCAN 通配符：匹配该会话下的所有 key。
+    主要用于 _refresh_session_ttl() 刷新所有 key 的过期时间。
+    Redis key pattern (without prefix) for scanning all keys belong to
     a specific user and session."""
 
     MARK_KEY = "user_id:{user_id}:session:{session_id}:mark:{mark}"
-    """Redis key pattern (without prefix) for storing message IDs that belong
+    """Redis List key：存储带有特定 mark 的 msg_id 列表。
+    每个 mark 对应一个独立的 Redis List。
+    Redis key pattern (without prefix) for storing message IDs that belong
     to a specific mark.
     """
 
     MESSAGE_KEY = "user_id:{user_id}:session:{session_id}:msg:{msg_id}"
-    """Redis key pattern (without prefix) for storing message payload data."""
+    """Redis String key：存储单条消息的 JSON 序列化内容。
+    读取时通过 mget 批量获取，避免 N+1 查询。
+    Redis key pattern (without prefix) for storing message payload data."""
 
     MARKS_INDEX_KEY = "user_id:{user_id}:session:{session_id}:marks_index"
-    """Redis key pattern (without prefix) for storing all mark names as a set.
+    """Redis Set key：存储该会话下所有 mark 名称的集合。
+    新增功能，用于快速获取所有 mark，避免每次都 SCAN 全量 key。
+    旧数据（无此 key）会在首次访问时通过 _scan_and_migrate_marks() 自动迁移。
+    Redis key pattern (without prefix) for storing all mark names as a set.
     This is used to avoid scanning all keys to find marks.
     """
 
@@ -129,7 +292,7 @@ class RedisMemory(MemoryBase):
             db=db,
             password=password,
             connection_pool=connection_pool,
-            decode_responses=True,
+            decode_responses=True,  # 自动将 bytes 解码为 str
             **kwargs,
         )
 
@@ -144,6 +307,9 @@ class RedisMemory(MemoryBase):
 
     def _decode_if_bytes(self, data: Any) -> Any:
         """Helper method to decode bytes to str if needed.
+
+        尽管初始化时设置了 decode_responses=True，某些 Redis 命令或旧版 SDK
+        仍可能返回 bytes，此方法作为防御性处理。
 
         Args:
             data (`Any`):
@@ -173,6 +339,8 @@ class RedisMemory(MemoryBase):
 
     def _get_session_key(self) -> str:
         """Get the Redis key for the current session.
+        生成当前会话的 Session List key，格式：
+        [prefix]user_id:{user_id}:session:{session_id}:messages
 
         Returns:
             `str`:
@@ -185,6 +353,8 @@ class RedisMemory(MemoryBase):
 
     def _get_session_pattern(self) -> str:
         """Get the Redis key pattern for all keys in the current session.
+        生成通配符模式，用于 SCAN 命令匹配该会话所有 key，格式：
+        [prefix]user_id:{user_id}:session:{session_id}:*
 
         Returns:
             `str`:
@@ -197,6 +367,8 @@ class RedisMemory(MemoryBase):
 
     def _get_mark_key(self, mark: str) -> str:
         """Get the Redis key for a specific mark.
+        生成某个 mark 的 List key，格式：
+        [prefix]user_id:{user_id}:session:{session_id}:mark:{mark}
 
         Args:
             mark (`str`):
@@ -214,6 +386,8 @@ class RedisMemory(MemoryBase):
 
     def _get_mark_pattern(self) -> str:
         """Get the Redis key pattern for all marks in the current session.
+        生成通配符模式，用于 SCAN 命令匹配该会话所有 mark key（旧数据迁移用），
+        格式：[prefix]user_id:{user_id}:session:{session_id}:mark:*
 
         Returns:
             `str`:
@@ -227,6 +401,8 @@ class RedisMemory(MemoryBase):
 
     def _get_marks_index_key(self) -> str:
         """Get the Redis key for the marks index set.
+        生成 Marks Index 的 Set key，格式：
+        [prefix]user_id:{user_id}:session:{session_id}:marks_index
 
         Returns:
             `str`:
@@ -239,6 +415,12 @@ class RedisMemory(MemoryBase):
 
     def _extract_mark_from_key(self, mark_key: str) -> str:
         """Extract the mark name from a full mark key.
+        从完整的 Redis mark key 中反向提取 mark 名称，用于旧数据迁移时
+        通过 SCAN 扫描到的 key 还原出 mark 名。
+
+        例：
+          输入:  "myapp:user_id:u1:session:s1:mark:round_1"
+          输出:  "round_1"
 
         Args:
             mark_key (`str`):
@@ -259,6 +441,8 @@ class RedisMemory(MemoryBase):
 
     def _get_message_key(self, msg_id: str) -> str:
         """Get the Redis key for a specific message.
+        生成单条消息数据的 String key，格式：
+        [prefix]user_id:{user_id}:session:{session_id}:msg:{msg_id}
 
         Args:
             msg_id (`str`):
@@ -279,6 +463,15 @@ class RedisMemory(MemoryBase):
         pipe: Any | None = None,
     ) -> None:
         """Refresh the TTL for the session keys (if `key_ttl` is set).
+
+        实现滑动 TTL 的核心方法：
+        1. 用 SCAN 遍历该会话下所有 key（分批，每批 100 个）；
+        2. 对每个 key 设置 EXPIRE；
+        3. 若传入了 pipe，将 EXPIRE 命令加入现有 pipeline（延迟执行）；
+           否则自己创建 pipeline 立即执行。
+
+        注意：大会话（key 数量多）时，SCAN 本身有一定开销，
+        不建议为大会话开启 key_ttl。
 
         Args:
             pipe (`Any | None`, optional):
@@ -315,6 +508,15 @@ class RedisMemory(MemoryBase):
     async def _scan_and_migrate_marks(self) -> list[str]:
         """Scan all mark keys and migrate them to the marks index.
 
+        向后兼容迁移方法：对于不存在 marks_index 的旧会话数据，
+        通过 SCAN 全量扫描所有 mark key，并将 mark 名称写入新的 marks_index Set。
+        此方法只在旧数据首次被访问时调用一次，迁移后后续操作走索引路径。
+
+        迁移步骤：
+        1. SCAN 匹配 mark 通配符，收集所有 mark key；
+        2. 从每个 mark key 反向提取 mark 名称；
+        3. 用 Pipeline 批量 SADD 到 marks_index。
+
         This method is only called once for old data that doesn't have
         a marks index yet. After migration, the marks index will be
         maintained automatically.
@@ -348,6 +550,12 @@ class RedisMemory(MemoryBase):
 
     async def _get_all_mark_keys(self) -> list[str]:
         """Get all mark keys, compatible with both old and new data.
+
+        决策树：
+        1. 尝试读 marks_index（SMEMBERS）→ 若非空，说明是新数据，直接用索引；
+        2. 若 marks_index 为空 → 检查 session_key 是否存在：
+           - 不存在：新会话，无数据，返回 []；
+           - 存在：旧会话无索引，执行迁移 _scan_and_migrate_marks()。
 
         For new data (with marks index), this method uses the index directly.
         For old data (without marks index), this method scans once and
@@ -385,6 +593,14 @@ class RedisMemory(MemoryBase):
     ) -> list[Msg]:
         """Get the messages from the memory by mark (if provided). Otherwise,
         get all messages.
+
+        实现细节：
+        1. mark=None → LRANGE session_key 获取全部 msg_id；
+           mark 不为 None → LRANGE mark_key 获取带该 mark 的 msg_id；
+        2. 若有 exclude_mark → LRANGE exclude_mark_key，从结果中排除；
+        3. MGET 批量获取消息数据（避免 N+1 查询，一次网络往返）；
+        4. 刷新 TTL（滑动过期）；
+        5. 若有压缩摘要且 prepend_summary=True，在结果前插入摘要消息。
 
         .. note:: If `mark` and `exclude_mark` are both provided, the messages
          will be filtered by both arguments.
@@ -477,6 +693,17 @@ class RedisMemory(MemoryBase):
     ) -> None:
         """Add message into the storage with the given mark (if provided).
 
+        实现细节（原子 Pipeline 操作）：
+        1. skip_duplicated=True 时，先 LRANGE session_key 获取所有已存在 ID，
+           过滤出新消息（防止重复）；
+        2. 用 Pipeline 原子性地执行以下操作：
+           a. RPUSH session_key [msg_id, ...] ← 追加到会话列表末尾
+           b. SET message_key JSON_data        ← 存储消息数据
+           c. RPUSH mark_key msg_id            ← 添加到各个 mark 列表
+           d. SADD marks_index_key mark_name   ← 维护 marks 索引
+           e. EXPIRE [所有相关 key] key_ttl   ← 刷新 TTL（若配置）
+        3. Pipeline.execute() 批量提交，减少网络往返。
+
         Args:
             memories (`Msg | list[Msg]`):
                 The message(s) to be added.
@@ -560,6 +787,17 @@ class RedisMemory(MemoryBase):
     ) -> int:
         """Remove message(s) from the storage by their IDs.
 
+        实现细节（Pipeline 批量删除）：
+        对每个要删除的 msg_id，执行以下三类操作（一起打包进 Pipeline）：
+        1. LREM session_key 0 msg_id      ← 从会话列表中删除（0=全部出现）
+        2. DEL message_key               ← 删除消息数据
+        3. LREM mark_key 0 msg_id        ← 从所有 mark 列表中删除
+
+        返回值计算：
+        Pipeline 的 results 列表包含每条命令的返回值，
+        每个 msg_id 对应 2 + len(mark_keys) 条命令，
+        取第 0、(2+n)、2*(2+n)... 位（即 lrem session_key 的结果）判断是否删成功。
+
         Args:
             msg_ids (`list[str]`):
                 The list of message IDs to be removed.
@@ -612,6 +850,16 @@ class RedisMemory(MemoryBase):
     ) -> int:
         """Remove messages from the storage by their marks.
 
+        实现细节：
+        1. LRANGE mark_key 获取该 mark 下所有 msg_id；
+        2. 调用 self.delete(msg_ids) 执行实际消息删除；
+        3. DEL mark_key                    ← 删除 mark 列表本身
+        4. SREM marks_index_key mark_name  ← 从索引中移除 mark 名
+        5. 刷新 TTL。
+
+        注意：若一个消息同时属于多个 mark，delete() 只删除消息本身及其在所有
+        mark 中的引用，其他 mark 的 List 中的此 msg_id 也会被清除。
+
         Args:
             mark (`str | list[str]`):
                 The mark(s) of the messages to be removed.
@@ -651,7 +899,18 @@ class RedisMemory(MemoryBase):
         return total_removed
 
     async def clear(self) -> None:
-        """Clear all messages belong to this session from the storage."""
+        """Clear all messages belong to this session from the storage.
+
+        实现细节（完整清理，Pipeline 原子执行）：
+        1. LRANGE session_key 获取所有 msg_id；
+        2. 对每个 msg_id DEL message_key；
+        3. DEL session_key（删除会话列表）；
+        4. DEL 所有 mark_key（删除各 mark 列表）；
+        5. DEL marks_index_key（删除 mark 索引）；
+        6. Pipeline.execute() 原子提交。
+
+        注意：不刷新 TTL（清空后 key 已不存在）。
+        """
         msg_ids = await self._client.lrange(self._get_session_key(), 0, -1)
         msg_ids = self._decode_list(msg_ids)
 
@@ -679,6 +938,8 @@ class RedisMemory(MemoryBase):
     async def size(self) -> int:
         """Get the number of messages in the storage.
 
+        使用 LLEN 获取 Session List 的长度，O(1) 操作。
+
         Returns:
             `int`:
                 The number of messages in the storage.
@@ -695,6 +956,27 @@ class RedisMemory(MemoryBase):
     ) -> int:
         """A unified method to update marks of messages in the storage (add,
         remove, or change marks).
+
+        实现细节（Pipeline 批量操作）：
+
+        步骤 1：确定目标 msg_id 集合
+            - old_mark 不为 None → LRANGE old_mark_key → 得到候选 ID
+            - old_mark 为 None   → LRANGE session_key  → 全部消息作为候选
+            - 若同时提供 msg_ids → 取交集过滤
+
+        步骤 2：判断是否需要清理 old_mark key
+            若 old_mark 下所有消息都被迁移走（removing_all_from_old_mark=True），
+            则删除 old_mark 的 List key 并从 marks_index 中移除。
+
+        步骤 3：对每个目标 msg_id 执行操作（Pipeline）：
+            a. LREM old_mark_key 0 msg_id   （若 old_mark 不为 None）
+            b. RPUSH new_mark_key msg_id    （若 new_mark 不为 None 且不重复）
+            c. SADD marks_index new_mark    （维护索引）
+
+        三种典型用法：
+            new_mark="round_2", old_mark="round_1"  → 将 round_1 的消息迁移到 round_2
+            new_mark="important", msg_ids=[...]      → 为指定消息添加 important 标签
+            new_mark=None, old_mark="temp"           → 删除所有消息的 temp 标签
 
         - If `msg_ids` is provided, the update will be applied to the messages
          with the specified IDs.
@@ -790,6 +1072,10 @@ class RedisMemory(MemoryBase):
     async def close(self, close_connection_pool: bool | None = None) -> None:
         """Close the Redis client connection.
 
+        使用场景：
+        - 非 async with 模式时，需手动调用此方法释放连接；
+        - async with 模式下，__aexit__ 会自动调用此方法。
+
         Args:
             close_connection_pool (`bool | None`, optional):
                 Decides whether to close the connection pool used by this
@@ -801,6 +1087,9 @@ class RedisMemory(MemoryBase):
 
     async def __aenter__(self) -> "RedisMemory":
         """Enter the async context manager.
+        支持 async with 语法，进入时返回自身：
+            async with RedisMemory(...) as memory:
+                await memory.add(...)
 
         Returns:
             `RedisMemory`:
@@ -815,6 +1104,7 @@ class RedisMemory(MemoryBase):
         traceback: Any,
     ) -> None:
         """Exit the async context manager and close the session.
+        退出 async with 块时自动关闭 Redis 连接，无论是否有异常。
 
         Args:
             exc_type (`type[BaseException] | None`):
